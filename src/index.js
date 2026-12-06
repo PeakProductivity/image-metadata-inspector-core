@@ -22,6 +22,11 @@ const VP8X_FLAG_XMP = 0x08;
 const VP8X_FLAG_ANIM = 0x04;
 
 const MAX_INFLATE_BYTES = 16 * 1024 * 1024;
+const MAX_FILE_INFLATE_BYTES = 32 * 1024 * 1024;
+const MAX_XMP_CHARS = 1024 * 1024;
+
+const PNG_METADATA_BLOCKLIST = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME', 'caBX']);
+const PNG_COLOR_OR_DENSITY_CHUNKS = new Set(['iCCP', 'sRGB', 'gAMA', 'cHRM', 'pHYs']);
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -156,9 +161,10 @@ function decodeXmlEntities(str) {
 
 /**
  * Pure JS synchronous RFC 1950 / RFC 1951 zlib inflater for PNG zTXt, compressed iTXt, and iCCP.
+ * Uses a doubling Uint8Array buffer bounded by maxBytes to prevent GC churn and zip-bomb RAM spikes.
  */
-function inflateZlib(input) {
-    if (!input || input.length < 6) return null;
+function inflateZlib(input, maxBytes = MAX_INFLATE_BYTES) {
+    if (!input || input.length < 6 || maxBytes <= 0) return null;
     const cmf = input[0];
     const flg = input[1];
     if ((cmf & 0x0f) !== 8) return null;
@@ -263,7 +269,24 @@ function inflateZlib(input) {
     ];
     const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
-    const out = [];
+    const initialCap = Math.min(maxBytes, Math.max(256, input.length * 2));
+    let out = new Uint8Array(initialCap);
+    let outLen = 0;
+
+    function ensureCapacity(extra) {
+        if (outLen + extra > maxBytes) {
+            throw new Error('Inflate output limit exceeded');
+        }
+        if (outLen + extra > out.length) {
+            let nextCap = out.length * 2;
+            while (nextCap < outLen + extra) nextCap *= 2;
+            nextCap = Math.min(nextCap, maxBytes);
+            const grown = new Uint8Array(nextCap);
+            grown.set(out.subarray(0, outLen), 0);
+            out = grown;
+        }
+    }
+
     let isFinal = 0;
     while (!isFinal) {
         isFinal = readBits(1);
@@ -278,10 +301,10 @@ function inflateZlib(input) {
             bytePos += 4;
             if ((len ^ nlen) !== 0xffff) throw new Error('Invalid stored block length');
             if (bytePos + len > input.length) throw new Error('Truncated stored payload');
-            if (out.length + len > MAX_INFLATE_BYTES) throw new Error('Inflate output limit exceeded');
-            for (let i = 0; i < len; i += 1) {
-                out.push(input[bytePos++]);
-            }
+            ensureCapacity(len);
+            out.set(input.subarray(bytePos, bytePos + len), outLen);
+            outLen += len;
+            bytePos += len;
             continue;
         }
 
@@ -319,8 +342,8 @@ function inflateZlib(input) {
         while (true) {
             const sym = decodeSymbol(litTable);
             if (sym < 256) {
-                if (out.length >= MAX_INFLATE_BYTES) throw new Error('Inflate output limit exceeded');
-                out.push(sym);
+                ensureCapacity(1);
+                out[outLen++] = sym;
             } else if (sym === 256) {
                 break;
             } else {
@@ -330,16 +353,17 @@ function inflateZlib(input) {
                 const distSym = decodeSymbol(distTable);
                 if (distSym >= DIST_BASE.length) throw new Error('Invalid distance symbol');
                 const dist = DIST_BASE[distSym] + readBits(DIST_EXTRA[distSym]);
-                if (dist > out.length) throw new Error('Invalid back-reference distance');
-                if (out.length + length > MAX_INFLATE_BYTES) throw new Error('Inflate output limit exceeded');
+                if (dist > outLen) throw new Error('Invalid back-reference distance');
+                ensureCapacity(length);
                 for (let k = 0; k < length; k += 1) {
-                    out.push(out[out.length - dist]);
+                    out[outLen] = out[outLen - dist];
+                    outLen += 1;
                 }
             }
         }
     }
 
-    return new Uint8Array(out);
+    return out.subarray(0, outLen);
 }
 
 /**
@@ -565,6 +589,9 @@ function parseExifBuffer(bytes) {
  */
 function parseXmpText(xmlText) {
     if (!xmlText || typeof xmlText !== 'string') return null;
+    if (xmlText.length > MAX_XMP_CHARS) {
+        xmlText = xmlText.slice(0, MAX_XMP_CHARS);
+    }
 
     function extractTagValues(tagName) {
         const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -610,20 +637,26 @@ function parseXmpText(xmlText) {
         ['c2pa', /\bc2pa\b/i],
         ['jumbf', /\bjumbf\b/i],
         ['ContentCredentials', /ContentCredentials|contentauthenticity/i],
-        ['trainedAlgorithmicMedia', /trainedAlgorithmicMedia/i],
     ];
     for (const [label, pattern] of c2paPatterns) {
         if (pattern.test(xmlText)) c2paMarkers.push(label);
     }
 
+    const aiDisclosureMarkers = [];
+    const hasTrainedAlgorithmicMedia = digitalSourceTypes.some((v) => /trainedAlgorithmicMedia/i.test(v))
+        || /\btrainedAlgorithmicMedia\b/i.test(xmlText);
+    if (hasTrainedAlgorithmicMedia) {
+        aiDisclosureMarkers.push('trainedAlgorithmicMedia');
+    }
+
     const aiMarkers = [];
     const aiPatterns = [
-        ['ComfyUI', /ComfyUI/i],
-        ['Stable Diffusion', /Stable Diffusion|AUTOMATIC1111/i],
-        ['Adobe Firefly', /Adobe Firefly/i],
-        ['Midjourney', /Midjourney/i],
-        ['DALL-E / OpenAI', /DALL-E|OpenAI|ChatGPT/i],
-        ['Google Imagen', /Imagen|Google AI/i],
+        ['ComfyUI', /\bComfyUI\b/i],
+        ['Stable Diffusion', /\bStable Diffusion\b|\bAUTOMATIC1111\b/i],
+        ['Adobe Firefly', /\bAdobe Firefly\b|\bFirefly\b/i],
+        ['Midjourney', /\bMidjourney\b/i],
+        ['DALL-E / OpenAI', /\bDALL-E\b|\bOpenAI\b|\bChatGPT\b/i],
+        ['Google Imagen', /\bGoogle\s+Imagen\b|\bImagen\s*[234]\b|\bGoogle\s+AI\b/],
     ];
     for (const [label, pattern] of aiPatterns) {
         if (pattern.test(xmlText)) aiMarkers.push(label);
@@ -638,10 +671,12 @@ function parseXmpText(xmlText) {
         createDate: createDates[0] || null,
         modifyDate: modifyDates[0] || null,
         digitalSourceType: digitalSourceTypes[0] || null,
+        aiDisclosure: aiDisclosureMarkers[0] || null,
         description: descriptions[0] || null,
         make: makes[0] || null,
         model: models[0] || null,
         c2paMarkers,
+        aiDisclosureMarkers,
         aiMarkers,
         rawXmlLength: xmlText.length,
     };
@@ -794,9 +829,9 @@ function scanJumbfHints(bytes) {
         ['c2pa.actions', /c2pa\.actions/],
         ['trainedAlgorithmicMedia', /trainedAlgorithmicMedia/],
         ['digitalCapture', /digitalCapture/],
-        ['Adobe Firefly / Content Credentials', /Adobe Firefly|Content Authenticity|Photoshop/i],
-        ['OpenAI / DALL-E / ChatGPT', /OpenAI|DALL-E|ChatGPT/i],
-        ['Google / Imagen', /Google LLC|Imagen/i],
+        ['Adobe Firefly / Content Credentials', /Adobe Firefly|\bFirefly\b|Content Authenticity/i],
+        ['OpenAI / DALL-E / ChatGPT', /\bOpenAI\b|\bDALL-E\b|\bChatGPT\b/i],
+        ['Google / Imagen', /Google LLC|\bGoogle\s+Imagen\b|\bImagen\s*[234]\b/],
         ['Truepic / Leica / Sony / Nikon', /Truepic|Leica|Sony|Nikon/i],
     ];
     for (const [label, pattern] of candidates) {
@@ -1102,6 +1137,30 @@ function parseJpeg(bytes) {
     const c2paHints = new Set();
     const metadataChunks = [];
     const strippableChunks = [];
+    let remainingInflateBytes = MAX_FILE_INFLATE_BYTES;
+    let inflateLimitExceeded = false;
+    const warnings = [];
+
+    function boundedInflate(payload) {
+        if (remainingInflateBytes <= 0) {
+            inflateLimitExceeded = true;
+            return null;
+        }
+        const cap = Math.min(MAX_INFLATE_BYTES, remainingInflateBytes);
+        try {
+            const inflated = inflateZlib(payload, cap);
+            if (inflated) {
+                remainingInflateBytes = Math.max(0, remainingInflateBytes - inflated.length);
+            }
+            return inflated;
+        } catch (err) {
+            if (err && /limit exceeded/i.test(err.message)) {
+                inflateLimitExceeded = true;
+                remainingInflateBytes = 0;
+            }
+            return null;
+        }
+    }
 
     let pos = 2;
     while (pos < bytes.length - 1) {
@@ -1175,6 +1234,8 @@ function parseJpeg(bytes) {
                 metadataChunks.push('APP13');
                 strippableChunks.push('APP13');
             }
+        } else if (marker === 0xee && startsWithAscii(payload, 'Adobe')) {
+            metadataChunks.push('APP14 (Adobe)');
         } else if (marker >= 0xe3 && marker <= 0xef) {
             const label = `APP${marker - 0xe0}`;
             metadataChunks.push(label);
@@ -1241,6 +1302,30 @@ function parsePng(bytes) {
     const c2paHints = new Set();
     const metadataChunks = [];
     const strippableChunks = [];
+    let remainingInflateBytes = MAX_FILE_INFLATE_BYTES;
+    let inflateLimitExceeded = false;
+    const warnings = [];
+
+    function boundedInflate(payload) {
+        if (remainingInflateBytes <= 0) {
+            inflateLimitExceeded = true;
+            return null;
+        }
+        const cap = Math.min(MAX_INFLATE_BYTES, remainingInflateBytes);
+        try {
+            const inflated = inflateZlib(payload, cap);
+            if (inflated) {
+                remainingInflateBytes = Math.max(0, remainingInflateBytes - inflated.length);
+            }
+            return inflated;
+        } catch (err) {
+            if (err && /limit exceeded/i.test(err.message)) {
+                inflateLimitExceeded = true;
+                remainingInflateBytes = 0;
+            }
+            return null;
+        }
+    }
 
     let pos = 8;
     while (pos + 12 <= bytes.length) {
@@ -1268,12 +1353,8 @@ function parsePng(bytes) {
             const key = nullIdx >= 0 ? latin1Decoder.decode(data.subarray(0, nullIdx)) : '';
             let text = '';
             if (nullIdx >= 0 && nullIdx + 2 <= data.length && data[nullIdx + 1] === 0) {
-                try {
-                    const inflated = inflateZlib(data.subarray(nullIdx + 2));
-                    if (inflated) text = decodeTextFlexible(inflated);
-                } catch {
-                    text = '';
-                }
+                const inflated = boundedInflate(data.subarray(nullIdx + 2));
+                if (inflated) text = decodeTextFlexible(inflated);
             }
             metadataChunks.push(`zTXt (${key || 'empty'})`);
             strippableChunks.push(`zTXt (${key || 'empty'})`);
@@ -1289,12 +1370,8 @@ function parsePng(bytes) {
                 const rawPayload = data.subarray(payloadStart);
                 let text = '';
                 if (compFlag === 1) {
-                    try {
-                        const inflated = inflateZlib(rawPayload);
-                        if (inflated) text = utf8Decoder.decode(inflated);
-                    } catch {
-                        text = '';
-                    }
+                    const inflated = boundedInflate(rawPayload);
+                    if (inflated) text = utf8Decoder.decode(inflated);
                 } else {
                     text = utf8Decoder.decode(rawPayload);
                 }
@@ -1328,11 +1405,7 @@ function parsePng(bytes) {
             const profileName = nullIdx >= 0 ? latin1Decoder.decode(data.subarray(0, nullIdx)) : null;
             let iccBytes = null;
             if (nullIdx >= 0 && nullIdx + 2 <= data.length && data[nullIdx + 1] === 0) {
-                try {
-                    iccBytes = inflateZlib(data.subarray(nullIdx + 2));
-                } catch {
-                    iccBytes = null;
-                }
+                iccBytes = boundedInflate(data.subarray(nullIdx + 2));
             }
             icc = parseIccProfile(iccBytes, profileName);
             metadataChunks.push('iCCP');
@@ -1362,6 +1435,10 @@ function parsePng(bytes) {
     if (exif?.userComment) aiEntries.push({ key: 'UserComment', source: 'eXIf', text: exif.userComment });
     const aiMetadata = extractAiMetadata(aiEntries, xmp);
 
+    if (inflateLimitExceeded) {
+        warnings.push('PNG decompressed text/ICC inflate budget (32 MB) exceeded; further compressed text chunks skipped.');
+    }
+
     return {
         width,
         height,
@@ -1378,6 +1455,7 @@ function parsePng(bytes) {
             dpi,
             time,
             textChunks,
+            inflateLimitExceeded,
         },
         webp: null,
         c2pa: {
@@ -1386,6 +1464,7 @@ function parsePng(bytes) {
             hints: [...c2paHints],
         },
         aiMetadata,
+        warnings,
     };
 }
 
@@ -1407,6 +1486,30 @@ function parseWebp(bytes) {
     const chunks = [];
     const metadataChunks = [];
     const strippableChunks = [];
+    let remainingInflateBytes = MAX_FILE_INFLATE_BYTES;
+    let inflateLimitExceeded = false;
+    const warnings = [];
+
+    function boundedInflate(payload) {
+        if (remainingInflateBytes <= 0) {
+            inflateLimitExceeded = true;
+            return null;
+        }
+        const cap = Math.min(MAX_INFLATE_BYTES, remainingInflateBytes);
+        try {
+            const inflated = inflateZlib(payload, cap);
+            if (inflated) {
+                remainingInflateBytes = Math.max(0, remainingInflateBytes - inflated.length);
+            }
+            return inflated;
+        } catch (err) {
+            if (err && /limit exceeded/i.test(err.message)) {
+                inflateLimitExceeded = true;
+                remainingInflateBytes = 0;
+            }
+            return null;
+        }
+    }
     const c2paSources = new Set();
     const c2paHints = new Set();
 
@@ -1561,7 +1664,13 @@ export function gradePrivacyRisk(audit) {
     if (audit.png?.textChunks?.length > 0 && !audit.aiMetadata?.detected) {
         mediumParts.push(`PNG text chunks (${audit.png.textChunks.length})`);
     }
-    if (audit.exif && !isHigh && mediumParts.length === 0) {
+    const hasNonOrientationExif = Boolean(
+        audit.exif && Object.entries(audit.exif).some(([k, v]) => k !== 'orientation' && v !== null && v !== undefined)
+    );
+    if (audit.xmp?.aiDisclosure) {
+        mediumParts.push(`IPTC DigitalSourceType (${audit.xmp.aiDisclosure})`);
+    }
+    if (hasNonOrientationExif && !isHigh && mediumParts.length === 0) {
         mediumParts.push('EXIF metadata tags');
     }
     if (audit.xmp && !isHigh && mediumParts.length === 0) {
@@ -1598,6 +1707,7 @@ export function inspectImageMetadata(input, options = {}) {
         : (format === 'png' ? parsePng(bytes) : parseWebp(bytes));
 
     const gps = parsed.exif?.gps || null;
+    const aiDisclosure = parsed.xmp?.aiDisclosure || null;
     const baseAudit = {
         filename,
         format,
@@ -1618,6 +1728,8 @@ export function inspectImageMetadata(input, options = {}) {
         webp: parsed.webp,
         c2pa: parsed.c2pa,
         aiMetadata: parsed.aiMetadata,
+        aiDisclosure,
+        warnings: parsed.warnings || [],
     };
 
     const { riskGrade, riskReasons } = gradePrivacyRisk(baseAudit);
@@ -1645,14 +1757,71 @@ export function inspectImageMetadata(input, options = {}) {
             hasCom: parsed.com.length > 0,
             hasC2pa: parsed.c2pa.detected,
             hasAiMetadata: parsed.aiMetadata.detected,
+            hasAiDisclosure: Boolean(aiDisclosure),
             hasCreatorPii,
         },
     };
 }
 
+function extractJpegNonDefaultOrientation(bytes) {
+    let pos = 2;
+    while (pos < bytes.length - 1) {
+        if (bytes[pos] !== 0xff) {
+            pos += 1;
+            continue;
+        }
+        while (pos < bytes.length && bytes[pos] === 0xff) {
+            pos += 1;
+        }
+        if (pos >= bytes.length) break;
+        const marker = bytes[pos++];
+        if (marker === JPEG_EOI || marker === JPEG_SOS) break;
+        if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01 || marker === JPEG_SOI) {
+            continue;
+        }
+        if (pos + 2 > bytes.length) break;
+        const segLen = readUint16BE(bytes, pos);
+        if (segLen < 2 || pos + segLen > bytes.length) break;
+        if (marker === 0xe1) {
+            const payload = bytes.subarray(pos + 2, pos + segLen);
+            if (startsWithAscii(payload, 'Exif\0\0')) {
+                const parsed = parseExifBuffer(payload);
+                const ori = parsed?.orientation;
+                if (Number.isInteger(ori) && ori >= 2 && ori <= 8) {
+                    return ori;
+                }
+            }
+        }
+        pos += segLen;
+    }
+    return null;
+}
+
+/**
+ * Build a minimal 34-byte (segLen=34, 36B with FFE1 marker) APP1 EXIF segment containing ONLY IFD0 Orientation (2..8).
+ */
+function buildMinimalOrientationApp1(orientation) {
+    const seg = new Uint8Array(36);
+    seg[0] = 0xff;
+    seg[1] = 0xe1;
+    seg[2] = 0x00;
+    seg[3] = 34;
+    seg[4] = 0x45; seg[5] = 0x78; seg[6] = 0x69; seg[7] = 0x66; seg[8] = 0x00; seg[9] = 0x00;
+    seg[10] = 0x49; seg[11] = 0x49;
+    seg[12] = 0x2a; seg[13] = 0x00;
+    seg[14] = 0x08; seg[15] = 0x00; seg[16] = 0x00; seg[17] = 0x00;
+    seg[18] = 0x01; seg[19] = 0x00;
+    seg[20] = 0x12; seg[21] = 0x01;
+    seg[22] = 0x03; seg[23] = 0x00;
+    seg[24] = 0x01; seg[25] = 0x00; seg[26] = 0x00; seg[27] = 0x00;
+    seg[28] = orientation & 0xff; seg[29] = 0x00; seg[30] = 0x00; seg[31] = 0x00;
+    return seg;
+}
+
 /**
  * Lossless binary JPEG metadata stripper.
- * Removes APP1..APP15 + COM while preserving SOI, APP0, SOF, DHT, DQT, DRI, SOS, entropy scan data, and EOI.
+ * Removes APP1..APP15 + COM while preserving SOI, APP0, APP14 "Adobe", SOF, DHT, DQT, DRI, SOS, entropy scan data, and EOI.
+ * Preserves EXIF Orientation (2..8) as a minimal Orientation-only APP1 segment so portrait photos stay upright.
  * Optional { preserveIcc: true } retains APP2 ICC_PROFILE segments.
  */
 export function stripJpegMetadata(input, options = {}) {
@@ -1662,9 +1831,11 @@ export function stripJpegMetadata(input, options = {}) {
         throw new Error('Invalid JPEG header (expected FFD8).');
     }
 
+    const orientationToKeep = extractJpegNonDefaultOrientation(bytes);
     const parts = [new Uint8Array([0xff, JPEG_SOI])];
     let pos = 2;
     let sawEoi = false;
+    let orientationInserted = false;
 
     while (pos < bytes.length - 1) {
         if (bytes[pos] !== 0xff) {
@@ -1694,11 +1865,17 @@ export function stripJpegMetadata(input, options = {}) {
         const segmentBytes = bytes.subarray(pos - 2, pos + segLen);
         const payload = bytes.subarray(pos + 2, pos + segLen);
 
+        if (orientationToKeep && !orientationInserted && marker !== 0xe0) {
+            parts.push(buildMinimalOrientationApp1(orientationToKeep));
+            orientationInserted = true;
+        }
+
         const isApp1To15 = marker >= 0xe1 && marker <= 0xef;
         const isCom = marker === JPEG_COM;
         const isKeepIcc = preserveIcc && marker === 0xe2 && startsWithAscii(payload, 'ICC_PROFILE\0');
+        const isKeepAdobeApp14 = marker === 0xee && startsWithAscii(payload, 'Adobe');
 
-        if ((!isApp1To15 && !isCom) || isKeepIcc) {
+        if ((!isApp1To15 && !isCom) || isKeepIcc || isKeepAdobeApp14) {
             parts.push(segmentBytes);
         }
 
@@ -1712,6 +1889,9 @@ export function stripJpegMetadata(input, options = {}) {
         }
     }
 
+    if (orientationToKeep && !orientationInserted) {
+        parts.splice(1, 0, buildMinimalOrientationApp1(orientationToKeep));
+    }
     if (!sawEoi) {
         parts.push(new Uint8Array([0xff, JPEG_EOI]));
     }
@@ -1719,25 +1899,20 @@ export function stripJpegMetadata(input, options = {}) {
 }
 
 /**
- * Lossless binary PNG metadata chunk stripper with fresh IEEE CRC32 recalculation.
- * Keeps strictly IHDR, PLTE, tRNS, IDAT, IEND (plus optional iCCP / sRGB / gAMA when requested).
- * Drops all tEXt, iTXt, zTXt, eXIf, tIME, caBX, pHYs, and unknown metadata chunks.
+ * Lossless binary PNG metadata chunk stripper using a strict metadata blocklist and fresh IEEE CRC32 recalculation.
+ * Always drops tEXt, zTXt, iTXt, eXIf, tIME, and caBX.
+ * Preserves ALL pixel, APNG (acTL, fcTL, fdAT), HDR (cICP, mDCV, cLLI), bKGD/tRNS/PLTE, and (when preserveIcc is true) iCCP/sRGB/gAMA/cHRM/pHYs chunks.
  */
 export function stripPngMetadata(input, options = {}) {
     const bytes = asUint8Array(input);
     const preserveIcc = Boolean(options.preserveIcc || options.preserveColorChunks);
     const preserveColorChunks = Boolean(options.preserveColorChunks);
-    const preserveSrgb = Boolean(options.preserveSrgb || preserveColorChunks);
-    const preserveGama = Boolean(options.preserveGama || preserveColorChunks);
+    const preserveSrgb = Boolean(preserveIcc || preserveColorChunks || options.preserveSrgb);
+    const preserveGama = Boolean(preserveIcc || preserveColorChunks || options.preserveGama);
 
     if (detectImageFormat(bytes) !== 'png') {
         throw new Error('Invalid PNG header (expected 89 50 4E 47 0D 0A 1A 0A).');
     }
-
-    const keepSet = new Set(PNG_CORE_CHUNKS);
-    if (preserveIcc) keepSet.add('iCCP');
-    if (preserveSrgb) keepSet.add('sRGB');
-    if (preserveGama) keepSet.add('gAMA');
 
     const parts = [PNG_SIGNATURE];
     let pos = 8;
@@ -1752,7 +1927,14 @@ export function stripPngMetadata(input, options = {}) {
             throw new Error(`Truncated PNG chunk "${type}" at offset ${pos}`);
         }
 
-        if (keepSet.has(type)) {
+        let shouldDrop = PNG_METADATA_BLOCKLIST.has(type);
+        if (!shouldDrop && PNG_COLOR_OR_DENSITY_CHUNKS.has(type)) {
+            if (type === 'sRGB') shouldDrop = !preserveSrgb;
+            else if (type === 'gAMA') shouldDrop = !preserveGama;
+            else shouldDrop = !preserveIcc;
+        }
+
+        if (!shouldDrop) {
             const chunkOut = new Uint8Array(12 + len);
             writeUint32BE(chunkOut, 0, len);
             chunkOut.set(bytes.subarray(pos + 4, dataEnd), 4);
@@ -1855,7 +2037,9 @@ export function stripImageMetadata(input, options = {}) {
     const format = detectImageFormat(bytes);
     let stripped;
     let mimeType;
+    let orientationPreserved = null;
     if (format === 'jpeg') {
+        orientationPreserved = extractJpegNonDefaultOrientation(bytes);
         stripped = stripJpegMetadata(bytes, options);
         mimeType = 'image/jpeg';
     } else if (format === 'png') {
@@ -1875,7 +2059,14 @@ export function stripImageMetadata(input, options = {}) {
         beforeBytes: bytes.length,
         afterBytes: stripped.length,
         savedBytes: Math.max(0, bytes.length - stripped.length),
+        orientationPreserved,
     };
+}
+
+function escapeMarkdownCell(value) {
+    return String(value ?? '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/([\\|`[\]!])/g, '\\$1');
 }
 
 function normalizeAuditList(results) {
@@ -1904,14 +2095,16 @@ export function auditToMarkdown(results) {
             item.aiMetadata?.detected ? `AI: ${item.aiMetadata.generators.join(', ')}` : null,
             item.c2pa?.detected ? `C2PA: ${item.c2pa.sources.join(', ')}` : null,
         ].filter(Boolean).join('; ') || 'None';
-        const safeName = String(item.filename || 'image').replace(/\|/g, '\\|');
-        lines.push(`| ${safeName} | ${String(item.format || '').toUpperCase()} | ${dims} | ${item.byteLength} B | **${item.riskGrade}** | ${gpsText} | ${camSw.replace(/\|/g, '\\|')} | ${aiC2pa.replace(/\|/g, '\\|')} |`);
+        const safeName = escapeMarkdownCell(item.filename || 'image');
+        const safeCamSw = escapeMarkdownCell(camSw);
+        const safeAiC2pa = escapeMarkdownCell(aiC2pa);
+        lines.push(`| ${safeName} | ${escapeMarkdownCell(String(item.format || '').toUpperCase())} | ${dims} | ${item.byteLength} B | **${escapeMarkdownCell(item.riskGrade)}** | ${escapeMarkdownCell(gpsText)} | ${safeCamSw} | ${safeAiC2pa} |`);
     }
 
     for (const item of list) {
         if (!item.riskReasons || item.riskReasons.length === 0) continue;
         lines.push('');
-        lines.push(`- **${item.filename}** (${item.riskGrade}): ${item.riskReasons.join('; ')}`);
+        lines.push(`- **${escapeMarkdownCell(item.filename)}** (${escapeMarkdownCell(item.riskGrade)}): ${escapeMarkdownCell(item.riskReasons.join('; '))}`);
     }
 
     lines.push('');

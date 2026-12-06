@@ -62,6 +62,7 @@ function buildTiffExif({
     model = 'X-T5',
     software = 'Capture One 23',
     dateTime = '2026:12:05 14:22:10',
+    orientation = 1,
     artist = null,
     copyright = null,
     bodySerial = null,
@@ -122,7 +123,7 @@ function buildTiffExif({
     // Reserve IFD0 table first? Easier to compute IFD0 size up front!
     if (make) ifd0Entries.push({ kind: 'ascii', tag: 0x010f, val: make });
     if (model) ifd0Entries.push({ kind: 'ascii', tag: 0x0110, val: model });
-    ifd0Entries.push({ kind: 'short', tag: 0x0112, val: 1 });
+    if (orientation != null) ifd0Entries.push({ kind: 'short', tag: 0x0112, val: orientation });
     if (software) ifd0Entries.push({ kind: 'ascii', tag: 0x0131, val: software });
     if (dateTime) ifd0Entries.push({ kind: 'ascii', tag: 0x0132, val: dateTime });
     if (artist) ifd0Entries.push({ kind: 'ascii', tag: 0x013b, val: artist });
@@ -843,7 +844,8 @@ test('Edge cases: NovelAI, Midjourney, large dynamic & stored zlib zTXt, big-end
     assert.equal(progCleanAudit.width, 768);
     assert.equal(progCleanAudit.height, 512);
     assert.equal(progCleanAudit.icc.name, 'Adobe RGB (1998)');
-    assert.equal(progCleanAudit.exif, null);
+    assert.equal(progCleanAudit.exif.orientation, 6);
+    assert.equal(progCleanAudit.exif.make, null);
 });
 
 test('CLI: inspect (--json, --md, --csv) and strip (default ICC preserve + --drop-icc) end-to-end smoke test', () => {
@@ -938,4 +940,162 @@ test('CLI: inspect (--json, --md, --csv) and strip (default ICC preserve + --dro
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('Hardening: JPEG Orientation 2..8 preservation and APP14 Adobe CMYK preservation', () => {
+    const sof0 = buildJpegSegment(0xc0, concat([new Uint8Array([8]), u16be(240), u16be(320), new Uint8Array([4, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0])]));
+    const sos = buildJpegSegment(0xda, new Uint8Array([4, 1, 0, 2, 0x11, 3, 0x11, 4, 0x11, 0, 63, 0]));
+    const adobeApp14 = buildJpegSegment(0xee, concat([encoder.encode('Adobe\0'), new Uint8Array([0, 100, 0, 0, 0, 2])]));
+    const customApp14 = buildJpegSegment(0xee, encoder.encode('CustomVendor14'));
+
+    for (const ori of [2, 3, 4, 5, 6, 7, 8]) {
+        const tiff = buildTiffExif({
+            make: 'Canon',
+            model: 'EOS R5',
+            orientation: ori,
+            gps: {
+                latRef: 'N',
+                latDms: [[47, 1], [0, 1], [0, 1]],
+                lonRef: 'E',
+                lonDms: [[8, 1], [0, 1], [0, 1]],
+            },
+        });
+        const jpg = concat([
+            new Uint8Array([0xff, 0xd8]),
+            buildJpegSegment(0xe1, concat([encoder.encode('Exif\0\0'), tiff])),
+            adobeApp14,
+            customApp14,
+            sof0,
+            sos,
+            new Uint8Array([0x12, 0x34, 0xff, 0xd9]),
+        ]);
+
+        const result = stripImageMetadata(jpg);
+        assert.equal(result.orientationPreserved, ori);
+
+        const cleanAudit = inspectImageMetadata(result.bytes, `ori-${ori}.jpg`);
+        assert.equal(cleanAudit.riskGrade, 'CLEAN');
+        assert.equal(cleanAudit.exif.orientation, ori);
+        assert.equal(cleanAudit.exif.make, null);
+        assert.equal(cleanAudit.gps, null);
+        assert.ok(cleanAudit.metadataChunks.includes('APP14 (Adobe)'));
+        assert.ok(!cleanAudit.metadataChunks.includes('APP14'));
+    }
+
+    // Orientation 1 (default) is not emitted as an APP1 segment
+    const ori1Jpg = concat([
+        new Uint8Array([0xff, 0xd8]),
+        buildJpegSegment(0xe1, concat([encoder.encode('Exif\0\0'), buildTiffExif({ make: 'Canon', orientation: 1 })])),
+        adobeApp14,
+        sof0,
+        sos,
+        new Uint8Array([0x12, 0x34, 0xff, 0xd9]),
+    ]);
+    const ori1Res = stripImageMetadata(ori1Jpg);
+    assert.equal(ori1Res.orientationPreserved, null);
+    const ori1Audit = inspectImageMetadata(ori1Res.bytes, 'ori-1.jpg');
+    assert.equal(ori1Audit.riskGrade, 'CLEAN');
+    assert.equal(ori1Audit.exif, null);
+    assert.ok(ori1Audit.metadataChunks.includes('APP14 (Adobe)'));
+});
+
+test('Hardening: PNG APNG acTL and HDR cICP preservation with strict metadata blocklist', () => {
+    const ihdr = concat([u32be(64), u32be(64), new Uint8Array([8, 6, 0, 0, 0])]);
+    const cicp = new Uint8Array([9, 16, 0, 1]); // BT.2100 PQ
+    const actl = concat([u32be(2), u32be(0)]); // 2 frames, infinite loop
+    const fctl = new Uint8Array(26);
+    const fdat = concat([u32be(1), zlib.deflateSync(new Uint8Array(16))]);
+    const iccp = concat([encoder.encode('Display P3\0'), new Uint8Array([0]), zlib.deflateSync(buildIccProfile('Display P3'))]);
+    const phys = concat([u32be(2835), u32be(2835), new Uint8Array([1])]);
+    const fakeIdat = zlib.deflateSync(new Uint8Array(16));
+
+    const pngBytes = concat([
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        buildPngChunk('IHDR', ihdr),
+        buildPngChunk('cICP', cicp),
+        buildPngChunk('acTL', actl),
+        buildPngChunk('iCCP', iccp),
+        buildPngChunk('pHYs', phys),
+        buildPngChunk('tEXt', encoder.encode('Author\0Hidden')),
+        buildPngChunk('tIME', concat([u16be(2026), new Uint8Array([12, 6, 10, 0, 0])])),
+        buildPngChunk('eXIf', buildTiffExif({ make: 'Sony' })),
+        buildPngChunk('caBX', encoder.encode('jumbc2pa.claim')),
+        buildPngChunk('fcTL', fctl),
+        buildPngChunk('IDAT', fakeIdat),
+        buildPngChunk('fdAT', fdat),
+        buildPngChunk('IEND', new Uint8Array(0)),
+    ]);
+
+    const strippedDefault = stripPngMetadata(pngBytes);
+    const defaultTypes = [];
+    let pos = 8;
+    while (pos + 12 <= strippedDefault.length) {
+        const len = (strippedDefault[pos] << 24 | strippedDefault[pos + 1] << 16 | strippedDefault[pos + 2] << 8 | strippedDefault[pos + 3]) >>> 0;
+        const type = String.fromCharCode(...strippedDefault.subarray(pos + 4, pos + 8));
+        defaultTypes.push(type);
+        const expectedCrc = crc32(strippedDefault, pos + 4, pos + 8 + len);
+        const actualCrc = (strippedDefault[pos + 8 + len] << 24 | strippedDefault[pos + 9 + len] << 16 | strippedDefault[pos + 10 + len] << 8 | strippedDefault[pos + 11 + len]) >>> 0;
+        assert.equal(actualCrc, expectedCrc, `CRC32 mismatch on ${type}`);
+        pos += 12 + len;
+    }
+    assert.deepEqual(defaultTypes, ['IHDR', 'cICP', 'acTL', 'fcTL', 'IDAT', 'fdAT', 'IEND']);
+    assert.equal(inspectImageMetadata(strippedDefault, 'apng-hdr.clean.png').riskGrade, 'CLEAN');
+
+    const strippedKeepIcc = stripPngMetadata(pngBytes, { preserveIcc: true });
+    const iccAudit = inspectImageMetadata(strippedKeepIcc, 'apng-hdr.icc.png');
+    assert.equal(iccAudit.riskGrade, 'CLEAN');
+    assert.equal(iccAudit.icc.name, 'Display P3');
+    assert.equal(iccAudit.png.dpi.x, 72);
+});
+
+test('Hardening: Spanish "imagen" and Photoshop non-false-positive, plus Markdown cell escaping', () => {
+    const xmpBenign = `<x:xmpmeta xmlns:x="adobe:ns:meta/">
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Adobe Photoshop 25.0 (Macintosh)">
+          <dc:description><rdf:Alt><rdf:li>imagen de producto sin ia</rdf:li></rdf:Alt></dc:description>
+        </rdf:Description>
+      </rdf:RDF>
+    </x:xmpmeta>`;
+    const benignJpeg = concat([
+        new Uint8Array([0xff, 0xd8]),
+        buildJpegSegment(0xe1, concat([encoder.encode('http://ns.adobe.com/xap/1.0/\0'), encoder.encode(xmpBenign)])),
+        buildJpegSegment(0xeb, encoder.encode('JP\x00\x00jumbc2pa.actions digitalCapture Edited in Photoshop CC, descripcion de imagen')),
+        buildJpegSegment(0xc0, concat([new Uint8Array([8]), u16be(100), u16be(100), new Uint8Array([3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0])])),
+        buildJpegSegment(0xda, new Uint8Array([3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])),
+        new Uint8Array([0x12, 0x34, 0xff, 0xd9]),
+    ]);
+    const benignAudit = inspectImageMetadata(benignJpeg, 'foto-ps.jpg');
+    assert.equal(benignAudit.aiMetadata.detected, false);
+    assert.deepEqual(benignAudit.aiMetadata.generators, []);
+    assert.ok(!benignAudit.c2pa.hints.includes('Adobe Firefly / Content Credentials'));
+    assert.ok(!benignAudit.c2pa.hints.includes('Google / Imagen'));
+
+    // Real Google Imagen marker in XMP is still detected
+    const xmpImagen = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Google Imagen 3"/></rdf:RDF></x:xmpmeta>`;
+    const imagenJpeg = concat([
+        new Uint8Array([0xff, 0xd8]),
+        buildJpegSegment(0xe1, concat([encoder.encode('http://ns.adobe.com/xap/1.0/\0'), encoder.encode(xmpImagen)])),
+        buildJpegSegment(0xc0, concat([new Uint8Array([8]), u16be(100), u16be(100), new Uint8Array([3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0])])),
+        buildJpegSegment(0xda, new Uint8Array([3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])),
+        new Uint8Array([0x12, 0x34, 0xff, 0xd9]),
+    ]);
+    const imagenAudit = inspectImageMetadata(imagenJpeg, 'imagen3.jpg');
+    assert.equal(imagenAudit.aiMetadata.detected, true);
+    assert.ok(imagenAudit.aiMetadata.generators.includes('Google Imagen'));
+
+    // Markdown cell escaping prevents table/link injection and newline breaks
+    const mdInjectedAudit = {
+        ...benignAudit,
+        filename: 'bad|name_[x]!`code`\nline2.jpg',
+        exif: { make: 'Cam|A', model: 'M[1]', software: 'Soft!ware`v1`\\test' },
+        riskReasons: ['Reason | with [link](http://evil) and `tick`!\nnewline'],
+    };
+    const md = auditToMarkdown([mdInjectedAudit]);
+    const tableRow = md.split('\n').find((line) => line.startsWith('| bad'));
+    assert.ok(tableRow, 'Expected escaped table row');
+    assert.ok(tableRow.includes('bad\\|name_\\[x\\]\\!\\`code\\` line2.jpg'));
+    assert.ok(tableRow.includes('Cam\\|A / M\\[1\\] / Soft\\!ware\\`v1\\`\\\\test'));
+    const bulletLine = md.split('\n').find((line) => line.startsWith('- **bad'));
+    assert.ok(bulletLine, 'Expected escaped risk reason bullet');
+    assert.ok(bulletLine.includes('Reason \\| with \\[link\\](http://evil) and \\`tick\\`\\! newline'));
 });
