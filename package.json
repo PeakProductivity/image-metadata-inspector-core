@@ -1,0 +1,35 @@
+{
+  "name": "image-metadata-inspector-core",
+  "version": "1.0.0",
+  "description": "Zero-dependency ESM binary EXIF, GPS, ComfyUI/SD AI prompt & C2PA metadata inspector and lossless JPEG/PNG/WebP stripper.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "image-metadata-inspector": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "exif",
+    "metadata",
+    "c2pa",
+    "comfyui",
+    "privacy",
+    "png",
+    "webp",
+    "jpeg"
+  ],
+  "homepage": "https://apps66.com/image-metadata-inspector",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PeakProductivity/image-metadata-inspector-core.git"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
